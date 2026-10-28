@@ -29,5 +29,42 @@ print(f"Building data for environment: {environment_name} [{build_platform}][{bo
 
 # Set data_dir for building the filesystem image
 # print(f"PROJECT_DATA_DIR before: {env['PROJECT_DATA_DIR']}")
-env["PROJECT_DATA_DIR"] = join(env["PROJECT_DIR"],"data", build_platform+"."+data_flash_size)
+data_dir = join(env["PROJECT_DIR"], "data", build_platform + "." + data_flash_size)
+custom_filesystem = config.get(
+    "env:" + environment_name, "custom_filesystem", default=""
+)
+
+if custom_filesystem:
+    overlay_dir = join(env["PROJECT_DIR"], "data", build_platform + "." + custom_filesystem)
+    staged_data_dir = join(env.subst("$BUILD_DIR"), "littlefs_data")
+
+    if os.path.exists(staged_data_dir):
+        shutil.rmtree(staged_data_dir)
+    shutil.copytree(data_dir, staged_data_dir)
+
+    remove_file = join(overlay_dir, ".remove")
+    if os.path.isfile(remove_file):
+        with open(remove_file, "r") as removals:
+            for line in removals:
+                relative_path = line.strip()
+                if not relative_path or relative_path.startswith("#"):
+                    continue
+                target = os.path.normpath(join(staged_data_dir, relative_path))
+                if os.path.commonpath([staged_data_dir, target]) != staged_data_dir:
+                    raise ValueError(f"Invalid LittleFS removal path: {relative_path}")
+                if os.path.isdir(target):
+                    shutil.rmtree(target)
+                elif os.path.exists(target):
+                    os.unlink(target)
+
+    shutil.copytree(
+        overlay_dir,
+        staged_data_dir,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns(".remove"),
+    )
+    data_dir = staged_data_dir
+
+print(f"LittleFS data source: {data_dir}")
+env["PROJECT_DATA_DIR"] = data_dir
 # print(f"PROJECT_DATA_DIR after: {env['PROJECT_DATA_DIR']}")
