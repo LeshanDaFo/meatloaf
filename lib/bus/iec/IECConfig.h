@@ -64,7 +64,13 @@ static_assert(PIN_IEC_SRQ_IN != PIN_IEC_SRQ_OUT,
 #endif
 #endif
 
-#if defined(IEC_USE_LINE_DRIVERS) || defined(IEC_SPLIT_SRQ)
+#if defined(IEC_SPLIT_SRQ) && defined(IEC_DIRECT_SRQ)
+#error "IEC_SPLIT_SRQ and IEC_DIRECT_SRQ are mutually exclusive"
+#endif
+
+// CLK/DATA line drivers do not imply that SRQ uses one too. Some boards keep
+// SRQ directly connected and use the GPIO's input/output mode as open drain.
+#if defined(IEC_SPLIT_SRQ) || (defined(IEC_USE_LINE_DRIVERS) && !defined(IEC_DIRECT_SRQ))
 #define IEC_USE_SRQ_LINE_DRIVER
 #endif
 
