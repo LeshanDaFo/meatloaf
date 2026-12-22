@@ -57,6 +57,10 @@ description = The internet is a massive floppy drive for your C64 with Meatloaf!
 ;environment = clauss-v1_1-n32r16v          ; MeatLoaf Carrier Board ClausS V1.1     (ESP32-S3, 32M Flash, 16M PSRAM)
 ;environment = bcd-s3-meatloaf              ; BCD-S3-Meatloaf (Beaupré Circuit Design)    (ESP32-S3, 16M Flash, 8M PSRAM)
 
+; MeatLoaf Claus Carrier PCB v1.0
+;environment = meatloaf-claus-s3-pcb-v1_0-n8r8
+;environment = meatloaf-claus-s3-pcb-v1_0-n16r8
+
 ; EXPERIMENTAL
 ; ESP32-C3
 ;environment = esp32-c3-super-mini          ;                                             (ESP32-C3, 4M Flash, NO PSRAM)
@@ -637,6 +641,44 @@ build_flags =
     -D ENABLE_DISPLAY
     -D ENABLE_CONSOLE
     -D ENABLE_CONSOLE_TCP
+
+[meatloaf_claus_pcb_v1_0]
+extends = esp32_base
+monitor_speed = 921600
+build_unflags =
+    -D DEBUG_SPEED=${env.monitor_speed}
+platform_packages =
+    tasmota/tool-mklittlefs@4.0.0
+build_flags =
+    ${env.build_flags}
+    -D PINMAP_MEATLOAF_CLAUS_V1_0
+    -D IEC_SPLIT_LINES
+    -D IEC_INVERTED_LINES
+    -D IEC_DIRECT_SRQ
+    -D SD_CARD
+    -D ENABLE_DISPLAY
+    -D ENABLE_CONSOLE
+    -D ENABLE_CONSOLE_TCP
+    -D EXTRA_DISK_FORMATS
+    -D DEBUG_SPEED=921600
+
+[env:meatloaf-claus-s3-pcb-v1_0-n8r8]
+extends = meatloaf_claus_pcb_v1_0
+board = esp32-s3-wroom-1-n8r8
+board_build.cmake_extra_args = "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;boards/claus-v1.0.defaults;boards/claus-v1.0-n8r8.defaults"
+custom_firmware_description = MeatLoaf Claus PCB V1.0 N8R8 - Original LittleFS, ohne Webinterface
+build_flags =
+    ${meatloaf_claus_pcb_v1_0.build_flags}
+    -D FLASH_SIZE=8
+
+[env:meatloaf-claus-s3-pcb-v1_0-n16r8]
+extends = meatloaf_claus_pcb_v1_0
+board = esp32-s3-wroom-1-n16r8
+board_build.cmake_extra_args = "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;boards/claus-v1.0.defaults"
+custom_firmware_description = MeatLoaf Claus PCB V1.0 N16R8 - Original LittleFS
+build_flags =
+    ${meatloaf_claus_pcb_v1_0.build_flags}
+    -D FLASH_SIZE=16
 
 [env:freenove-esp32-s3-wroom-1]
 extends = esp32_base
