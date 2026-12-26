@@ -649,6 +649,9 @@ build_unflags =
     -D DEBUG_SPEED=${env.monitor_speed}
 platform_packages =
     tasmota/tool-mklittlefs@4.0.0
+extra_scripts =
+    ${esp32_base.extra_scripts}
+    pre:build_version.py
 build_flags =
     ${env.build_flags}
     -D PINMAP_MEATLOAF_CLAUS_V1_0
@@ -679,6 +682,17 @@ custom_firmware_description = MeatLoaf Claus PCB V1.0 N16R8 - Original LittleFS
 build_flags =
     ${meatloaf_claus_pcb_v1_0.build_flags}
     -D FLASH_SIZE=16
+
+[env:meatloaf-claus-s3-pcb-v1_0-n32r16v]
+extends = meatloaf_claus_pcb_v1_0
+board = esp32-s3-wroom-2-n32r16v
+board_build.cmake_extra_args = "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;boards/claus-v1.0.defaults;boards/claus-v1.0-n32r16v.defaults"
+custom_firmware_description = MeatLoaf Claus PCB V1.0 N32R16V - Original LittleFS
+custom_data_flash_size = 16m
+build_flags =
+    ${meatloaf_claus_pcb_v1_0.build_flags}
+    -D FLASH_SIZE=32
+    -D PSRAM_SIZE=16
 
 [env:freenove-esp32-s3-wroom-1]
 extends = esp32_base
