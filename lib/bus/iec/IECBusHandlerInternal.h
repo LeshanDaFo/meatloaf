@@ -277,7 +277,7 @@ IEC_GLOBAL unsigned long timer_start_us;
 
 // delayMicroseconds on some platforms does not work if called when interrupts are disabled
 // => define a version that does work on all supported platforms
-void RAMFUNC(delayMicrosecondsISafe)(uint16_t t);
+void delayMicrosecondsISafe(uint16_t t);
 
 
 // define digitalReadFastExtIEC according to whether IEC lines are inverted or not

@@ -5,7 +5,9 @@
 
 #include <soc/gpio_num.h>
 
-#define PSRAM_SIZE              8
+#ifndef PSRAM_SIZE
+#define PSRAM_SIZE 8
+#endif
 
 #define PIN_CARD_DETECT         GPIO_NUM_NC
 #define PIN_CARD_DETECT_FIX     GPIO_NUM_NC
