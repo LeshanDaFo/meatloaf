@@ -33,12 +33,12 @@ jobs:
         run: |
           git remote add upstream https://github.com/idolpx/meatloaf.git
           git fetch origin main
-          git fetch upstream main
+          git fetch upstream main:refs/remotes/upstream/main
 
-      - name: Verify and fast-forward main
+      - name: Merge upstream main into main
         run: |
           git switch main
-          git merge --ff-only upstream/main
+          git merge --no-edit upstream/main
 
       - name: Push updated main
         run: |
