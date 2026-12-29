@@ -331,7 +331,7 @@ bool FlashMFile::readEntry( std::string filename )
                     if ( apath != "/" )
                         apath += "/";
                     
-                    resetURL(apath + entryFilename);
+                    resetURL(apath + entryFilename, true);
                     //Debug_printv( "Found! file[%s] url[%s]", name.c_str(), url.c_str() );
                     //_exists = true;
                     closedir( d );
@@ -485,7 +485,9 @@ bool FlashHandle::dispose() {
     bool ok = true;
     if (file_h != nullptr) {
 
-        ok = fclose( file_h ) == 0;
+        // On Windows fclose() returns 0 even when its last write fails, so flush first
+        ok = fflush( file_h ) == 0;
+        ok = fclose( file_h ) == 0 && ok;
         file_h = nullptr;
         // rc = -255;
     }
