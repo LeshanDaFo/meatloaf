@@ -46,10 +46,12 @@
 
 using namespace WebDav;
 
-// GET/PUT body buffer: internal DMA-capable RAM, alive only while a transfer
+// GET, PUT and COPY buffer: internal DMA-capable RAM, alive only while a transfer
 // runs. Measured on fujiloaf-rev0 (4 MB, SDSPI): 8 KB = PUT 281-304 KB/s,
 // GET 197 KB/s; 4 KB = PUT 233-257, GET 169-182; 16 KB = same as 8 KB.
 static const int DAV_IO_BUF = 8192;
+// Used when the large one does not fit beside a background transfer's stack.
+static const int DAV_IO_BUF_SMALL = 4096;
 // Keep this much internal DMA-capable DRAM free when choosing the internal
 // chunk. If the chunk is in PSRAM, SDSPI still needs a 512-byte bounce block
 // per sector plus SPI DMA alignment buffers, and lwIP needs small internal
@@ -59,23 +61,29 @@ static const size_t DAV_INTERNAL_RESERVE = 2048;
 static const size_t DAV_DMA_MIN_FREE = 3072;
 static const size_t DAV_DMA_MIN_LARGEST = 2048;
 
-static uint8_t *dav_alloc_chunk(int chunkSize)
+// chunkSize returns the size of the buffer.
+static uint8_t *dav_alloc_chunk(int &chunkSize)
 {
     const uint32_t dmaCaps = MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
     uint8_t *chunk = nullptr;
-    if (heap_caps_get_largest_free_block(dmaCaps) >= (size_t)chunkSize + DAV_INTERNAL_RESERVE)
-        chunk = (uint8_t *)heap_caps_malloc(chunkSize, dmaCaps);
-    if (!chunk)
+    for (int size : {DAV_IO_BUF, DAV_IO_BUF_SMALL})
     {
-        // A PSRAM chunk needs the SD bounce block, SPI DMA private buffers and
-        // lwIP state to fit in DMA-capable internal RAM. Refuse rather than
-        // risk a failed SD read/write or a driver allocation crash.
-        if (heap_caps_get_free_size(dmaCaps) < DAV_DMA_MIN_FREE ||
-            heap_caps_get_largest_free_block(dmaCaps) < DAV_DMA_MIN_LARGEST)
-            return nullptr;
-        chunk = (uint8_t *)malloc(chunkSize);
+        chunkSize = size;
+        if (heap_caps_get_largest_free_block(dmaCaps) >= size + DAV_INTERNAL_RESERVE)
+            chunk = static_cast<uint8_t *>(heap_caps_malloc(size, dmaCaps));
+        if (chunk)
+            return chunk;
     }
-    return chunk;
+
+    // A PSRAM chunk needs the SD bounce block, SPI DMA private buffers and
+    // lwIP state to fit in DMA-capable internal RAM. Refuse rather than
+    // risk a failed SD read/write or a driver allocation crash.
+    if (heap_caps_get_free_size(dmaCaps) < DAV_DMA_MIN_FREE ||
+        heap_caps_get_largest_free_block(dmaCaps) < DAV_DMA_MIN_LARGEST)
+        return nullptr;
+    Debug_printv("internal memory is short, using a slower PSRAM buffer");
+    chunkSize = DAV_IO_BUF;
+    return static_cast<uint8_t *>(malloc(chunkSize));
 }
 
 // Lock timeouts run on the monotonic clock: wall time jumps when SNTP syncs.
@@ -323,32 +331,32 @@ static int mfile_copy_recursive(const std::string &source, const std::string &de
         if (!srcStream || !srcStream->isOpen())
             return -ENOENT;
 
+        // Before the destination is opened, so that a refusal leaves no empty file.
+        int chunkSize = 0;
+        std::unique_ptr<uint8_t, decltype(&free)> chunk(dav_alloc_chunk(chunkSize), free);
+        if (!chunk) {
+            srcStream->close();
+            return -ENOSPC;
+        }
+
         auto dstStream = dstFile->getSourceStream(std::ios_base::out);
         if (!dstStream || !dstStream->isOpen()) {
             srcStream->close();
             return -EIO;
         }
 
-        const int chunkSize = 8192;
-        uint8_t *chunk = (uint8_t *)malloc(chunkSize);
-        if (!chunk) {
-            srcStream->close();
-            dstStream->close();
-            return -ENOSPC;
-        }
         int ret = 0;
         uint32_t copied = 0;
         for (;;) {
-            uint32_t r = srcStream->read(chunk, chunkSize);
+            uint32_t r = srcStream->read(chunk.get(), chunkSize);
             if (r == 0)
                 break;
-            if (dstStream->write(chunk, r) != r) {
+            if (dstStream->write(chunk.get(), r) != r) {
                 ret = -ENOSPC;
                 break;
             }
             copied += r;
         }
-        free(chunk);
         // A move deletes the source after this, so an incomplete copy must not
         // pass for a whole one. A network stream may not know its size.
         if (ret == 0 && srcFile->scheme.empty() && copied < srcStream->size())
@@ -1070,7 +1078,7 @@ int Server::doGet(Request &req, Response &resp)
     // Internal DMA-capable RAM, like doPut, when it leaves DMA headroom for the
     // SD driver; otherwise PSRAM (the SD driver reads one bounced sector at a
     // time, which is slower but keeps the small DMA buffers available).
-    const int chunkSize = DAV_IO_BUF;
+    int chunkSize = 0;
     uint8_t *chunk = dav_alloc_chunk(chunkSize);
     if (!chunk) {
         stream->close();
@@ -1786,8 +1794,8 @@ int Server::doPut(Request &req, Response &resp)
     // buffer as a separate single-block write. Measured on fujiloaf-rev0
     // (SDSPI, 4 MB PUT): 38.6 s inside write() from PSRAM, 11-12 s from DMA
     // RAM (see DAV_IO_BUF for the sizes measured). PSRAM is the fallback when
-    // the internal chunk would leave too little DMA headroom.
-    const int chunkSize = DAV_IO_BUF;
+    // even the small internal chunk would leave too little DMA headroom.
+    int chunkSize = 0;
     uint8_t *chunk = dav_alloc_chunk(chunkSize);
     if (!chunk) {
         stream->close();
