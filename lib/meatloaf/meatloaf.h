@@ -160,6 +160,13 @@ public:
         return _size;
     };
 
+    // True when size() is only an estimate (e.g. a disk directory block count)
+    // and the real end is found by reading the block chain until it ends.
+    // MMediaStream::read() then lets readFile() find the end instead of
+    // stopping at _size, and callers that must not trust the size (HTTP
+    // Content-Length, read loops) can fall back to streaming until EOF.
+    virtual bool sizeIsEstimate() { return false; };
+
     // Declare the extent of a stream that cannot work it out for itself. A
     // media stream opened with NO entry selected (direct access, "#") is the
     // raw container, and nothing sets _size for that view -- which leaves
@@ -189,6 +196,10 @@ public:
     // its record semantics on; everything else answers 0 / nullptr.
     virtual uint8_t relRecordLength() { return 0; }
     virtual std::unique_ptr<RELStorage> relStorage() { return nullptr; }
+
+    // Track and sector of the first block of the selected entry of a disk
+    // image; false for any other stream.
+    virtual bool startBlock(uint8_t& track, uint8_t& sector) { (void)track; (void)sector; return false; }
 
     // CBM name (UTF-8) in a P00 container's header; false for any other stream.
     virtual bool x00Header(std::string& name) { (void)name; return false; }
@@ -263,6 +274,15 @@ public:
 
     virtual size_t error() {
         return _error;
+    }
+
+    // read() answers 0 both at the end of a file and when a transfer breaks off. Whether the
+    // `total` bytes read until then are the whole file. Without a size only error() can tell.
+    bool isWholeFile(uint32_t total) {
+        if (size() == 0 || sizeIsEstimate())
+            return error() == 0;
+
+        return total >= size();
     }
 
     virtual bool eos()  {
@@ -858,6 +878,10 @@ public:
     static std::vector<MFileSystem*> availableOther;
 
     static MFile* File(std::string name, bool default_fs = false);
+    // Fast-loader raw-name lookup in a container: the last path component is a
+    // literal directory-entry name, so a leading ':' must survive the CBM "/:"
+    // path cleanup (Fishbomb Side B entry 34 is ": .'-...").
+    static MFile* FileRawName(std::string name);
     static MFile* File(std::shared_ptr<MFile> file);
     static MFile* File(MFile* file);
     //static MFile* SourceFile(MFile* file);

@@ -209,8 +209,8 @@ void IECFileDevice::begin()
 #ifdef IEC_FP_MMZAK
   IECDevice::enableFastLoader(IEC_FP_MMZAK, true);
 #endif
-#ifdef IEC_FP_N0SDOS
-  IECDevice::enableFastLoader(IEC_FP_N0SDOS, true);
+#ifdef IEC_FP_N0SD0S
+  IECDevice::enableFastLoader(IEC_FP_N0SD0S, true);
 #endif
 #ifdef IEC_FP_SAMSJOURNEY
   IECDevice::enableFastLoader(IEC_FP_SAMSJOURNEY, true);
@@ -235,6 +235,12 @@ void IECFileDevice::begin()
 #endif
 #ifdef IEC_FP_TRANSWARP
   IECDevice::enableFastLoader(IEC_FP_TRANSWARP, true);
+#endif
+#ifdef IEC_FP_BKSLOAD
+  IECDevice::enableFastLoader(IEC_FP_BKSLOAD, true);
+#endif
+#ifdef IEC_FP_NECIFFL
+  IECDevice::enableFastLoader(IEC_FP_NECIFFL, true);
 #endif
 
   m_statusBufferPtr = 0;
@@ -420,6 +426,14 @@ uint8_t IECFileDevice::read()
 uint8_t IECFileDevice::read(uint8_t *buffer, uint8_t bufferSize)
 {
   processPending();
+
+  // a failed open leaves the channel marked with -128; reading it would
+  // only reach the drive's "unopened channel" path
+  if( m_channel>=15 || m_readBufferLen[m_channel]==-128 )
+    {
+      m_eoi = true;
+      return 0;
+    }
 
   uint8_t res = 0;
 
@@ -744,6 +758,7 @@ void IECFileDevice::fileTask()
         Serial.print(m_channel); Serial.print(F(": ")); Serial.println((const char *) m_writeBuffer);
 #endif
         bool ok = open(m_channel, (const char *) m_writeBuffer, m_writeBufferLen);
+        m_rawFilenameOpen = false;
         m_readBufferLen[m_channel] = ok ? 0 : -128;
         m_writeBufferLen = 0;
         m_channel = 0xFF; 
@@ -816,6 +831,9 @@ void IECFileDevice::fileTask()
 
 bool IECFileDevice::isFastLoaderRequest(const char *cmd)
 {
+#ifdef IEC_FP_HYPRALOAD
+  uint8_t hypraRxtx = IEC_FLRX_NONE;
+#endif
 #ifdef IEC_SUPPORT_SOFTLOAD
   // ------------------- software fast loader detection --------------------
   //
@@ -843,20 +861,60 @@ bool IECFileDevice::isFastLoaderRequest(const char *cmd)
       if( len > m_writeBufferLen-6 ) len = m_writeBufferLen-6;
       m_fastload.memWrite(m_writeBuffer[3] | (m_writeBuffer[4]<<8), m_writeBuffer+6, len);
     }
-  else if( m_writeBufferLen>=5 && strncmp_P(cmd, PSTR("M-E"), 3)==0 )
+  else
     {
-      // read the CRC before memExec() rolls the state -- an M-E that resolves
-      // to no loader is the interesting case for adding a new one, and its CRC
-      // is the only evidence of which loader it was
-      flIsExec  = true;
-      flAddress = m_writeBuffer[3] | (m_writeBuffer[4]<<8);
-      flCrc     = m_fastload.crc();
-      flRxtx    = m_fastload.rxtx();
-      flVariant = m_fastload.memExec(flAddress, &flParam, &flMatched);
+      // M-E and U3..U8/UC..UH both run the handler lookup at an address. The
+      // CRC is read before memExec() rolls the state -- an exec that resolves
+      // to no loader is the interesting case for adding a new one, and its
+      // CRC is the only evidence of which loader it was.
+      auto runLoaderAt = [&](uint16_t address, bool catchAll)
+      {
+        flIsExec  = true;
+        flAddress = address;
+        flCrc     = m_fastload.crc();
+        flRxtx    = m_fastload.rxtx();
+        flVariant = m_fastload.memExec(address, &flParam, &flMatched, catchAll);
+#if defined(IEC_FP_HYPRALOAD)
+        if( flVariant==IEC_FLV_HYPRALOAD ) hypraRxtx = flRxtx;
+#endif
 
-      // a loader the user has turned off is reported but not started
-      if( flVariant!=IEC_FLV_NONE && !isFastLoaderEnabled(iecFastLoadFamily(flVariant)) )
-        { flDisabled = flVariant; flVariant = IEC_FLV_NONE; flMatched = false; }
+#if defined(IEC_FP_NECIFFL) && defined(IEC_SUPPORT_SECTOROPS)
+        // NEC IFFL uploads nothing, so there is no CRC to know it by: its first
+        // stage is in the BAM, which "I" has just put at $0700, and the BAM
+        // carries its name. The byte after the address is the file number.
+        if( flVariant==IEC_FLV_NONE && !flMatched && flAddress==0x07C0 )
+          {
+            uint8_t bam[256];
+            if( epyxReadSector(18, 0, bam) && memcmp(bam+0xF0, "NEC IFFL V1.1", 13)==0 )
+              {
+                flVariant = IEC_FLV_NEC_IFFL;
+                flParam   = m_writeBufferLen>5 ? m_writeBuffer[5] : 0;
+                flMatched = true;
+              }
+          }
+#endif
+
+        // a loader the user has turned off is reported but not started
+        if( flVariant!=IEC_FLV_NONE && !isFastLoaderEnabled(iecFastLoadFamily(flVariant)) )
+          { flDisabled = flVariant; flVariant = IEC_FLV_NONE; flMatched = false; }
+
+#if defined(IEC_FP_N0SD0S) && defined(IEC_IMPL_SOFTLOAD)
+        // its computer is about to look at DATA: before anything else, even the
+        // log, say that the drive is busy
+        if( flVariant==IEC_FLV_NOSTALGIA && m_handler!=NULL ) m_handler->holdDATA();
+#endif
+      };
+
+      if( m_writeBufferLen>=5 && strncmp_P(cmd, PSTR("M-E"), 3)==0 )
+        runLoaderAt(m_writeBuffer[3] | (m_writeBuffer[4]<<8), true);
+      else
+        {
+          uint16_t uaddr = iecFastLoadUserAddress(m_writeBuffer, m_writeBufferLen);
+          // U3..U8 / UC..UH jump to $0500+3*n in drive RAM (Maniac Mansion
+          // starts its loader with U3). Only a loader this upload identified
+          // can match; the $0500 catch-all rows must not claim the jump.
+          if( uaddr!=0 ) runLoaderAt(uaddr, false);
+        }
     }
 #endif
 
@@ -1027,6 +1085,8 @@ bool IECFileDevice::isFastLoaderRequest(const char *cmd)
     }
   else if( m_uploadCtr==239 && strncmp_P(cmd, PSTR("M-E\x8b\x04"), 5)==0 )
     {
+      if( m_handler!=NULL )
+        m_handler->claimBusExclusive(this, IEC_FLV_HYPRALOAD, hypraRxtx);
 #if DEBUG>0
       Serial.println(F("HYPRALOAD FASTLOAD DETECTED"));
 #endif
@@ -1151,6 +1211,10 @@ bool IECFileDevice::startFastLoader(uint8_t variant, uint8_t param, uint8_t rxtx
   (void) variant; (void) param; (void) rxtx; (void) cmd; (void) cmdLen;
   return false;
 #else
+
+  // A loader that needs the bus to itself takes it for the drive that detected
+  // it; setBusExclusive() deactivates every other device until the C64 resets.
+  m_handler->claimBusExclusive(this, variant, rxtx);
 
   // Three of sd2iec's loaders are protocols IECBusHandler already speaks, at
   // the very same M-E addresses the signature matchers above watch for. Route
@@ -1297,6 +1361,7 @@ void IECFileDevice::reset()
   m_uploadCtr = 0;
   m_eoi = true;
   m_statusEoi = true;
+  m_rawFilenameOpen = false;
 #ifdef IEC_SUPPORT_SOFTLOAD
   // a half-finished upload and a resident-loader arm are both gone after a
   // RESET: the computer starts over, and GEOS re-sends "GEOS" when it boots

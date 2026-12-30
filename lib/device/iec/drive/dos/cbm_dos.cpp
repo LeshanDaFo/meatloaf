@@ -300,14 +300,62 @@ void CbmDos::cmdBlockAllocate(const std::string& command, bool allocate)
 
 // B-E <channel> <drive> <track> <sector>: read the block into the buffer and
 // run it. There is no 6502 here to run it on; VICE answers "needs TDE" the
-// same way.
+// same way. A few blocks are known, though: copy protections that leave a
+// value in the drive RAM for the computer to read back with M-R. For those
+// the value is put there, as their code would do on a disk that is genuine.
+
+namespace {
+
+struct KnownBlockCode {
+    uint8_t     len;        // bytes from the start of the block in the CRC
+    uint16_t    crc;        // CRC-16 (poly $A001 reflected, init $FFFF)
+    uint16_t    address;    // where the code leaves its answer
+    uint8_t     value;
+    const char *name;
+};
+
+const KnownBlockCode s_knownBlockCode[] = {
+    // XOR $BA encrypted. Steps the head and reads track 6, then $FF at $01FF
+    // when no read failed. The game checks it with M-R $01FF.
+    { 0xC1, 0x5BEA, 0x01FF, 0xFF, "Kennedy Approach check" },
+};
+
+uint16_t blockCrc(const uint8_t *data, uint16_t len)
+{
+    uint16_t crc = 0xFFFF;
+    for ( uint16_t i = 0; i < len; i++ )
+    {
+        crc ^= data[i];
+        for ( uint8_t b = 0; b < 8; b++ )
+            crc = (crc & 1) ? (crc >> 1) ^ 0xA001 : crc >> 1;
+    }
+    return crc;
+}
+
+} // namespace
+
 void CbmDos::cmdBlockExecute(const std::string& command)
 {
     int p[4] = { 0, 0, 0, 0 };
     if ( !blockParams(command, p, 4) || !trackSectorInRange(p[2], p[3]) )
         return;
-    if ( m_host.dosBlockTransfer( p[0], p[2], p[3], false, false ) )
-        m_host.dosSetStatus(ST_UNKNOWN_DRIVECODE);
+    if ( !m_host.dosBlockTransfer( p[0], p[2], p[3], false, false ) )
+        return;
+
+    const uint8_t *data = m_host.dosBlockData(p[0]);
+    for ( const auto &k : s_knownBlockCode )
+    {
+        if ( data == nullptr || blockCrc(data, k.len) != k.crc )
+            continue;
+        Debug_printv("B-E %d/%d: %s, $%02X at $%04X", p[2], p[3], k.name, k.value, k.address);
+        m_host.dosMemory().write(k.address, &k.value, 1);
+        m_host.dosSetStatus(ST_OK);
+        return;
+    }
+
+    if ( data != nullptr )
+        Debug_printv("B-E %d/%d: unknown code, crc[%04X]", p[2], p[3], blockCrc(data, 0xC1));
+    m_host.dosSetStatus(ST_UNKNOWN_DRIVECODE);
 }
 
 
@@ -425,6 +473,14 @@ void CbmDos::cmdMemoryRead(uint16_t address)
     MemoryIdentity id = memoryIdentity();
     if ( id.bytes != nullptr )
         got = overlayMemoryIdentity(id.bytes, id.address, address, data, got, count);
+    else if ( got == 0 && address >= 0x8000 )
+    {
+        // No ROM file: answer at least what programs read to know which drive
+        // this is, a 1541 as by default. N0SDOS stops with DRIVE ERROR if it
+        // does not find one.
+        got = overlayMemoryIdentity("\x0D\xED", 0xFEA0, address, data, got, count);
+        got = overlayMemoryIdentity("\x34\xB1", 0xE5C6, address, data, got, count);
+    }
     m_host.dosSetStatusData((char *) data, got);
     Debug_printv("address[%04X] data[%s]", address, mstr::toHex(data, got).c_str());
 }
@@ -451,6 +507,13 @@ void CbmDos::cmdMemoryWrite(uint16_t address)
 // which needs an extension to say what kind.
 void CbmDos::cmdNew(const std::string& command, size_t colon_position)
 {
+    if ( m_host.dosWriteProtected() )
+    {
+        Debug_printv("format refused: write protect on");
+        m_host.dosSetStatus(ST_WRITE_PROTECT_ON);
+        return;
+    }
+
     // N0:name.dhd (or .d1m .d2m .d4m) makes a new CMD container - also in
     // VDrive mode, whose own N: cannot create these types.
     {
@@ -519,6 +582,11 @@ void CbmDos::cmdNew(const std::string& command, size_t colon_position)
 // L[d]:name toggles the lock bit (vdrive_command_lockunlock).
 void CbmDos::cmdLock(const std::string& arg)
 {
+    if ( m_host.dosWriteProtected() )
+    {
+        m_host.dosSetStatus(ST_WRITE_PROTECT_ON);
+        return;
+    }
     std::string name = stripDrivePrefix(fromWire(arg));
     if ( name.empty() || hasWildcard(name) )
     {
@@ -539,6 +607,11 @@ void CbmDos::cmdLock(const std::string& arg)
 // S[path]:pattern - scratch every matching file.
 void CbmDos::cmdScratch(const std::string& command, size_t colon_position)
 {
+    if ( m_host.dosWriteProtected() )
+    {
+        m_host.dosSetStatus(ST_WRITE_PROTECT_ON);
+        return;
+    }
     Debug_printv("scratch");
     uint8_t n = 0;
 
@@ -716,6 +789,11 @@ bool CbmDos::trackSectorInRange(int track, int sector)
 
 std::shared_ptr<MStream> CbmDos::openImageForUpdate(std::unique_ptr<MFile>& image)
 {
+    if ( m_host.dosWriteProtected() )
+    {
+        m_host.dosSetStatus(ST_WRITE_PROTECT_ON);
+        return nullptr;
+    }
     MFile *cwd = m_host.dosCwd();
     if ( cwd == nullptr )
     {
@@ -776,6 +854,11 @@ bool CbmDos::hasWildcard(const std::string& name)
 // new name must be free (63), the old one must exist (62).
 void CbmDos::cmdRename(const std::string& arg)
 {
+    if ( m_host.dosWriteProtected() )
+    {
+        m_host.dosSetStatus(ST_WRITE_PROTECT_ON);
+        return;
+    }
     std::string body = fromWire(arg);
     size_t eq = body.find('=');
     if ( eq == std::string::npos )
@@ -826,6 +909,11 @@ void CbmDos::cmdRename(const std::string& arg)
 // R-H:name (vdrive_command_renameheader)
 void CbmDos::cmdRenameHeader(const std::string& arg)
 {
+    if ( m_host.dosWriteProtected() )
+    {
+        m_host.dosSetStatus(ST_WRITE_PROTECT_ON);
+        return;
+    }
     std::string name = stripDrivePrefix(fromWire(arg));
     if ( hasWildcard(name) )
     {
@@ -849,6 +937,11 @@ void CbmDos::cmdRenameHeader(const std::string& arg)
 // first source's type and the rest are appended. REL is not concatenated.
 void CbmDos::cmdCopy(const std::string& arg)
 {
+    if ( m_host.dosWriteProtected() )
+    {
+        m_host.dosSetStatus(ST_WRITE_PROTECT_ON);
+        return;
+    }
     std::string body = fromWire(arg);
     size_t eq = body.find('=');
     if ( eq == std::string::npos )

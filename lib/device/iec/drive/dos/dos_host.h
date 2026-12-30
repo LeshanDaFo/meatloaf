@@ -44,6 +44,9 @@ public:
   // U1/U2 (cbm=false) and B-R/B-W (cbm=true) on a direct-access channel:
   // between the disk block and the channel's 256-byte buffer.
   virtual bool     dosBlockTransfer(uint8_t ch, uint8_t t, uint8_t s, bool for_write, bool cbm) = 0;
+  // The 256 bytes of the block buffer of a direct-access channel, nullptr if
+  // the channel is not one
+  virtual const uint8_t *dosBlockData(uint8_t ch) = 0;
   virtual void     dosChangePartition(int pnum) = 0;
   virtual void     dosTapeCommand(const std::string& command) = 0;
   virtual driveMemory& dosMemory() = 0;
@@ -54,6 +57,10 @@ public:
   virtual bool     dosArmResidentFastLoader(uint8_t variant, uint8_t rxtx) = 0;
   virtual void     dosReset() = 0;
   virtual uint8_t  dosDeviceNumber() = 0;
+
+  // Per-drive write protect (the sd2iec W-1 / W-0 command).
+  virtual bool     dosWriteProtected() = 0;
+  virtual void     dosSetWriteProtected(bool enable) = 0;
 
   // Sleep/wake a device by ID, or the current device if no ID given.
   virtual void     dosSleepDevice(uint8_t devnr) = 0;

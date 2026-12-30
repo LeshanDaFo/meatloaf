@@ -213,6 +213,8 @@ struct afp_server {
 	char signature[16];
 	unsigned short flags;
 	int connect_state;
+	/* New for every connection, a reconnect included. */
+	unsigned int connection_id;
 	/* Set once login has completed; only then may the login be shared. */
 	unsigned char logged_in;
 	/* The server ended the session; afp_server_reap_closed() frees it. */
@@ -276,6 +278,9 @@ struct afp_server {
 	unsigned int attention_quantum;
 	unsigned int attention_len;
 	char * attention_buffer;
+	/* Handler threads still using this server. */
+	unsigned int attention_handlers;
+	unsigned char being_removed;
 
 };
 
@@ -335,6 +340,7 @@ int afp_status_header(char * text, int * len);
 int afp_status_server(struct afp_server * s,char * text, int * len);
 
 
+/* Returns NULL on failure, with the reason in errno. */
 struct afp_server * afp_server_full_connect(void * priv, struct afp_connection_request * req);
 
 void * just_end_it_now(void *other);
@@ -408,10 +414,20 @@ void afp_server_list_unlock(void);
  * _set() requires the list lock held; _clear() takes it itself. */
 void afp_server_loop_set(struct afp_server * server);
 void afp_server_loop_clear(void);
+void afp_server_attention_begin(struct afp_server * server);
+void afp_server_attention_end(struct afp_server * server);
 
 int afp_unmount_volume(struct afp_volume * volume);
 void afp_server_closed_by_peer(struct afp_server * server);
 void afp_server_reap_closed(void);
+
+enum afp_session_state {
+	AFP_SESSION_ENDED,	/* Nothing left to do; the library frees it */
+	AFP_SESSION_DROPPED,	/* The connection broke, the server is still listed */
+	AFP_SESSION_OPEN
+};
+enum afp_session_state afp_server_session_state(struct afp_server * server,
+	unsigned int connection_id);
 int afp_unmount_all_volumes(struct afp_server * server);
 
 #define volume_is_readonly(x) (((x)->attributes&kReadOnly) || \

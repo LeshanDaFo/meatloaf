@@ -81,6 +81,49 @@ check_put_chunked_status_fast() {
   dav DELETE /sd/zz_chk_cf.bin >/dev/null
 }
 
+check_put_chunked_answer() {
+  # Finder's uploads are answered before the end of their framing is read. The
+  # answer must arrive, and the connection stay usable, whether the client
+  # sends that end at once or only after the answer.
+  python3 - "$HOST" <<'PY' || fail "answer lost or connection closed after a chunked PUT"
+import socket, sys
+host = sys.argv[1]
+bad = []
+for size in (1000, 131072):                        # served by httpd and by the worker
+    for wait in (False, True):
+        for attempt in range(8):
+            s = socket.create_connection((host, 80), timeout=30)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            got = []
+            try:
+                f = s.makefile("rb")
+                def status():
+                    got.append(int(f.readline().split()[1]))
+                    while f.readline().strip():
+                        pass
+                s.sendall(("PUT /sd/zz_chk_ca.bin HTTP/1.1\r\nHost: x\r\nUser-Agent: WebDAVFS/3\r\n"
+                           "Transfer-Encoding: chunked\r\nX-Expected-Entity-Length: %d\r\n\r\n" % size).encode())
+                for at in range(0, size, 16384):
+                    n = min(16384, size - at)
+                    s.sendall((b"" if at == 0 else b"\r\n") + b"%x\r\n" % n + b"x" * n)
+                if wait:
+                    status()
+                s.sendall(b"\r\n0\r\n\r\n")
+                if not wait:
+                    status()
+                s.sendall(b"HEAD /sd/zz_chk_ca.bin HTTP/1.1\r\nHost: x\r\nUser-Agent: WebDAVFS/3\r\n\r\n")
+                status()
+            except (OSError, IndexError, ValueError):
+                pass
+            s.close()
+            if len(got) != 2 or got[0] not in (200, 201) or got[1] != 200:
+                bad.append((size, wait, got))
+print("bad", bad, file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+  dav DELETE /sd/zz_chk_ca.bin >/dev/null
+}
+
 check_put_expect_prompt() {
   # The server must answer "Expect: 100-continue" before the body arrives;
   # otherwise the client sits out its whole expect timeout (5 s here).
@@ -412,35 +455,41 @@ check_get_plus() {
 
 check_refused_put_body() {
   # An upload refused before its body is read must not leave the body on the
-  # connection to be parsed as requests (offloaded PUTs, > 64 KB).
+  # connection to be parsed as requests (offloaded PUTs, > 64 KB). It is a race,
+  # so try it several times and look at the folder the body asks to delete.
+  # '?' in a name is refused; '#' is stored.
+  dav MKCOL /sd/zz_chk_refused >/dev/null
   python3 - "$HOST" <<'PY' || fail "body of a refused PUT was parsed as a request"
 import socket, sys
 host = sys.argv[1]
-body = b"DELETE /sd/zz_never HTTP/1.1\r\n\r\n" * 4000          # ~130 KB of request-like text
-s = socket.create_connection((host, 80), timeout=20)
-s.sendall(("PUT /sd/zz%23refused.bin HTTP/1.1\r\nHost: x\r\nUser-Agent: WebDAVFS/3\r\n"
-          "Content-Length: " + str(len(body)) + "\r\n\r\n").encode())
-try:
-    s.sendall(body)
-    s.sendall(b"OPTIONS / HTTP/1.1\r\nHost: x\r\n\r\n")
-except OSError:
-    pass                                           # server closed: fine
-data = b""
-try:
-    while True:
-        d = s.recv(4096)
-        if not d:
-            break
-        data += d
-        if data.count(b"HTTP/1.1 ") >= 3:
-            break
-except OSError:
-    pass
-statuses = [l.split(b" ")[1] for l in data.split(b"\r\n") if l.startswith(b"HTTP/1.1 ")]
-print("statuses", statuses, file=sys.stderr)
-bad = [x for x in statuses if x not in (b"403", b"200", b"100")]
+body = b"DELETE /sd/zz_chk_refused HTTP/1.1\r\n\r\n" * 4000   # ~150 KB of request-like text
+bad = []
+for attempt in range(20):
+    s = socket.create_connection((host, 80), timeout=20)
+    data = b""
+    try:
+        s.sendall(("PUT /sd/zz%3Frefused.bin HTTP/1.1\r\nHost: x\r\nUser-Agent: WebDAVFS/3\r\n"
+                   "Content-Length: " + str(len(body)) + "\r\n\r\n").encode() + body)
+    except OSError:
+        pass                                       # server closed: fine
+    try:
+        while True:
+            d = s.recv(4096)
+            if not d:
+                break
+            data += d
+    except OSError:
+        pass
+    s.close()
+    statuses = [l.split(b" ")[1] for l in data.split(b"\r\n") if l.startswith(b"HTTP/1.1 ")]
+    if [x for x in statuses if x != b"403"]:
+        bad.append(statuses)
+print("bad", bad, file=sys.stderr)
 sys.exit(1 if bad else 0)
 PY
+  local s; s=$(dav PROPFIND /sd/zz_chk_refused -H "Depth: 0")
+  [ "$s" = 207 ] || fail "folder named in the refused body: $s, want 207"
+  dav DELETE /sd/zz_chk_refused >/dev/null
 }
 
 check_lock_token_header_not_a_pass() {
@@ -456,8 +505,10 @@ check_delete_drops_member_locks() {
   printf 'x' > "$TMP/lk"
   dav DELETE /sd/zz_chk_dl >/dev/null; dav MKCOL /sd/zz_chk_dl >/dev/null
   put_file lk /sd/zz_chk_dl/f >/dev/null
-  local s; lock /sd/zz_chk_dl/f
-  dav DELETE /sd/zz_chk_dl >/dev/null
+  local s; lock /sd/zz_chk_dl/f; local t=$TOK
+  s=$(dav DELETE /sd/zz_chk_dl); [ "$s" = 423 ] || fail "DELETE of a folder with a locked file: $s, want 423"
+  s=$(dav DELETE /sd/zz_chk_dl -H "If: <$H/sd/zz_chk_dl/f> (<$t>)")
+  [ "$s" = 204 ] || fail "the same with its token: $s, want 204"
   dav MKCOL /sd/zz_chk_dl >/dev/null
   s=$(put_file lk /sd/zz_chk_dl/f); [ "$s" = 201 ] || fail "PUT after folder delete: $s, want 201 (stale lock)"
   dav DELETE /sd/zz_chk_dl >/dev/null
@@ -472,6 +523,28 @@ check_move_drops_source_lock() {
   [ "$s" = 201 ] || fail "MOVE $s"
   s=$(put_file lk /sd/zz_chk_ms.txt); [ "$s" = 201 ] || fail "PUT to moved-away name: $s, want 201 (stale lock)"
   dav DELETE /sd/zz_chk_ms.txt >/dev/null; dav DELETE /sd/zz_chk_md.txt >/dev/null
+}
+
+check_lock_destination() {
+  # The token belongs to the destination, so the list is tagged with it.
+  printf 'x' > "$TMP/lk"
+  put_file lk /sd/zz_chk_ls.txt >/dev/null
+  local s; lock /sd/zz_chk_ld.txt; local t=$TOK
+  s=$(dav COPY /sd/zz_chk_ls.txt -H "Destination: $H/sd/zz_chk_ld.txt")
+  [ "$s" = 423 ] || fail "COPY onto a locked file: $s, want 423"
+  s=$(dav COPY /sd/zz_chk_ls.txt -H "Destination: $H/sd/zz_chk_ld.txt" -H "If: <$H/sd/zz_chk_ld.txt> (<$t>)")
+  [ "$s" = 204 ] || fail "COPY with its token: $s, want 204"
+  s=$(dav MOVE /sd/zz_chk_ls.txt -H "Destination: $H/sd/zz_chk_ld.txt" -H "If: <$H/sd/zz_chk_ld.txt> (<$t>)")
+  [ "$s" = 204 ] || fail "MOVE with its token: $s, want 204"
+  unlock /sd/zz_chk_ld.txt "$t" >/dev/null; dav DELETE /sd/zz_chk_ld.txt >/dev/null
+}
+
+check_lock_other_case() {
+  # FAT finds the same file in any case, so its lock holds in any case.
+  printf 'x' > "$TMP/lk"
+  local s; lock /sd/zz_chk_lkx.txt; local t=$TOK
+  s=$(put_file lk /sd/ZZ_CHK_LKX.TXT); [ "$s" = 423 ] || fail "PUT in another case: $s, want 423"
+  unlock /sd/zz_chk_lkx.txt "$t" >/dev/null; dav DELETE /sd/zz_chk_lkx.txt >/dev/null
 }
 
 check_put_on_collection() {

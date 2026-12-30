@@ -63,6 +63,12 @@ namespace WebDav
     // "Expect: 100-continue" (it does so as soon as the header block is in).
     bool body_capture_continue_sent(httpd_req_t *req);
 
+    // Make the connection read as ended: drop what the server has already read
+    // ahead and answer every later read with end-of-stream, so nothing still
+    // buffered can be parsed as the next request. The response already sent is
+    // not affected, and the server closes the session on its next read.
+    void body_capture_end_input(httpd_req_t *req);
+
     // Hand back the captured raw request body for this request: the bytes after
     // the end-of-headers marker. Returns false when there is no capture
     // context, the CRLFCRLF was not found, or the capture overflowed -- in all
@@ -71,4 +77,7 @@ namespace WebDav
     // length.
     bool body_capture_get(httpd_req_t *req, const char **body, size_t *body_len);
 
+    // Drop what the server has read ahead of the handler on this connection. It
+    // keeps the start of a chunked body there and never removes it itself.
+    void body_capture_drop_read_ahead(httpd_req_t *req);
 } // namespace WebDav

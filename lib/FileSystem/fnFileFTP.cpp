@@ -65,7 +65,8 @@ int FileHandlerFTP::finish_store()
     // learns the file is complete - and then waits for its reply.
     bool timed_out = _ftp->close();
     int code = _ftp->status();
-    if (timed_out || code < 200 || code > 299)
+    // It also confirms a file that was cut short, since it cannot tell.
+    if (_failed || timed_out || code < 200 || code > 299)
     {
         Debug_printf("FileHandlerFTP - STOR of \"%s\" not confirmed (reply %d)\n", _path.c_str(), code);
         errno = EIO;
@@ -85,7 +86,12 @@ bool FileHandlerFTP::start_transfer()
         return false;
     }
 
-    if (_ftp->open_file(_path, false, (unsigned long)_pos))
+    unsigned long offset = static_cast<unsigned long>(_pos);
+    bool failed = _ftp->open_file(_path, false, offset);
+    // The server may have ended the connection while the file sat idle
+    if (failed && (!_ftp->control_connected() || _ftp->status() == 421) && !_ftp->reconnect())
+        failed = _ftp->open_file(_path, false, offset);
+    if (failed)
     {
         Debug_printf("FileHandlerFTP - RETR failed at offset %ld\n", _pos);
         errno = EIO;
@@ -143,23 +149,28 @@ size_t FileHandlerFTP::read(void *ptr, size_t size, size_t n)
     size_t want = size * n;
     uint8_t *out = (uint8_t *)ptr;
     size_t total = 0;
+    bool resumed = false;
 
     while (total < want)
     {
         // The server closes the data connection at end of file, so an empty
         // socket is not necessarily the end - wait while it is still open.
-        int avail = _ftp->data_available();
-        if (avail <= 0)
+        if (_ftp->wait_for_data().is_error())
         {
-            if (!_ftp->data_connected())
-                break; // end of file
-            fnSystem.delay(1);
+            // A transfer can be cut off while the file sits idle: resume it once
+            if (_size < 0 || resumed)
+                break;
+            resumed = true;
+            stop_transfer();
+            if (!start_transfer())
+                break;
             continue;
         }
 
+        size_t avail = static_cast<size_t>(_ftp->data_available());
         size_t chunk = want - total;
-        if (chunk > (size_t)avail)
-            chunk = (size_t)avail;
+        if (chunk > avail)
+            chunk = avail;
         if (chunk > FTP_STREAM_CHUNK)
             chunk = FTP_STREAM_CHUNK;
 
@@ -206,6 +217,7 @@ size_t FileHandlerFTP::write(const void *ptr, size_t size, size_t n)
         if (_ftp->write_file((uint8_t *)(in + total), (unsigned short)chunk))
         {
             errno = EIO;
+            _failed = true;
             break;
         }
         total += chunk;
@@ -219,33 +231,8 @@ size_t FileHandlerFTP::write(const void *ptr, size_t size, size_t n)
 int FileHandlerFTP::seek(long int off, int whence)
 {
     long int target;
-
-    switch (whence)
-    {
-    case SEEK_SET:
-        target = off;
-        break;
-    case SEEK_CUR:
-        target = _pos + off;
-        break;
-    case SEEK_END:
-        if (_size < 0)
-        {
-            errno = ESPIPE; // no size from the server, so no end to seek to
-            return -1;
-        }
-        target = _size + off;
-        break;
-    default:
-        errno = EINVAL;
+    if (!seek_target(off, whence, _pos, _size, &target))
         return -1;
-    }
-
-    if (target < 0)
-    {
-        errno = EINVAL;
-        return -1;
-    }
 
     if (target == _pos)
         return 0;

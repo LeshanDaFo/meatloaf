@@ -86,7 +86,7 @@ public:
         uint32_t write(uint32_t offset, const uint8_t* buf, uint32_t count);
 
         // Load data from any MStream into backing store.
-        // For SD-backed files: fileSize=0 streams until EOF.
+        // fileSize=0 streams until EOF. False, with nothing kept, when the data ends early.
         bool loadFromStream(MStream* stream, uint32_t fileSize = 0);
 
         // Create an SD-backed CachedFile at the given SD path.
@@ -334,6 +334,27 @@ protected:
     std::atomic<uint32_t> activity_count{0};
     std::atomic<uint32_t> io_active{0};
     std::atomic<uint32_t> holders{0};
+};
+
+// Holds a session for one slow request, so the broker does not disconnect it
+// half way. The idle time starts over when the request ends.
+class SessionHold
+{
+public:
+    explicit SessionHold(MSession &session) : _session(session)
+    {
+        _session.hold();
+    }
+    ~SessionHold()
+    {
+        _session.updateActivity();
+        _session.unhold();
+    }
+    SessionHold(const SessionHold &) = delete;
+    SessionHold &operator=(const SessionHold &) = delete;
+
+private:
+    MSession &_session;
 };
 
 
@@ -614,6 +635,18 @@ public:
         lock();
         disposeByKey(key);
         unlock();
+    }
+
+    // Take a session out of the repo; the caller disconnects it. False when it is no longer
+    // there, also when another session has its key by now.
+    static bool remove(const std::shared_ptr<MSession>& session)
+    {
+        lock();
+        auto entry = session_repo.find(session->getKey());
+        bool found = entry != session_repo.end() && entry->second == session;
+        if (found) session_repo.erase(entry);
+        unlock();
+        return found;
     }
 
     // Dispose of a session now instead of at the next service() passes, unless somebody else has or

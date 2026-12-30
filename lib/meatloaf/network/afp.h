@@ -41,6 +41,7 @@ extern "C" {
 
 #include "fnFS.h"
 #include "../../../include/debug.h"
+#include "../../../include/global_types.h"
 #include "make_unique.h"
 
 #include <dirent.h>
@@ -71,8 +72,9 @@ bool parseAFPPath(const std::string& path, std::string& volume_name, std::string
 
 class AFPMSession : public MSession {
 public:
-    AFPMSession(std::string host, uint16_t port = AFP_DEFAULT_PORT)
-        : MSession("afp://" + host + ":" + std::to_string(port), host, port)
+    AFPMSession(std::string host, uint16_t port, const std::string& user,
+                const std::string& password)
+        : MSession(sessionKey(host, port, user), host, port), _user(user), _password(password)
     {
         keep_alive_interval = 0;
         Debug_printv("AFPMSession created for %s:%d", host.c_str(), port);
@@ -84,14 +86,16 @@ public:
 
     static std::string getScheme() { return "afp"; }
 
-    void setCredentials(const std::string& user, const std::string& password) {
-        _user = user;
-        _password = password;
-    }
-
     bool connect() override;
     void disconnect() override;
     bool keep_alive() override;
+    bool isConnected() const override;
+
+    // Returns this user's open session, or logs in to a new one. Null when that fails, or when the
+    // password is not the open session's.
+    static std::shared_ptr<AFPMSession> obtain(const std::string& host, const std::string& port,
+                                               const std::string& user,
+                                               const std::string& password);
 
     struct afp_server* getServer() { return _server; }
 
@@ -102,11 +106,14 @@ public:
     const std::vector<std::string>& getVolumes();
 
 private:
+    // Names the user but not the password, because SessionBroker logs its keys.
+    static std::string sessionKey(const std::string& host, uint16_t port, const std::string& user);
     void enumerateVolumes();
 
     std::string _user;
     std::string _password;
     struct afp_server* _server = nullptr;
+    unsigned int _connection_id = 0;
     std::map<std::string, struct afp_volume*> _mounted_volumes;
     std::vector<std::string> _volumes_list;
     bool _volumes_enumerated = false;
@@ -130,39 +137,12 @@ public:
         // Writable media: a read-only share or a missing permission
         // surfaces as a failed open or write, not as this flag.
         isWritable = true;
-        uint16_t afp_port = port.empty() ? AFP_DEFAULT_PORT : std::stoi(port);
-        std::string key = "afp://" + host + ":" + std::to_string(afp_port);
-
-        // Try to find an existing connected session first.
-        _session = SessionBroker::find<AFPMSession>(key);
-
-        if (!_session) {
-            // New session: credentials must be set BEFORE connect() so that
-            // afp_server_full_connect() picks them up for DHX/DHX2 auth.
-            auto newSession = std::make_shared<AFPMSession>(host, afp_port);
-            if (!user.empty() || !password.empty())
-                newSession->setCredentials(user, password);
-            if (newSession->connect()) {
-                SessionBroker::add(key, newSession);
-                _session = newSession;
-            }
-        }
-
-        if (!_session || !_session->isConnected()) {
-            Debug_printv("Failed to obtain AFP session for %s:%d", host.c_str(), afp_port);
-            m_isNull = true;
-            return;
-        }
-
         parseAFPPath(this->path, volume_name, file_path);
 
-        if (!volume_name.empty()) {
-            _volume = _session->getVolume(volume_name);
-            if (!_volume) {
-                Debug_printv("Failed to get AFP volume: %s", volume_name.c_str());
-                m_isNull = true;
-                return;
-            }
+        if (openSession().is_error())
+        {
+            m_isNull = true;
+            return;
         }
 
         if (mstr::contains(name, "?") || mstr::contains(name, "*"))
@@ -203,9 +183,11 @@ protected:
     struct afp_file_info* _dir_base = nullptr;
     struct afp_file_info* _dir_iter = nullptr;
 
-    struct afp_volume* getAFP() { return _volume; }
+    struct afp_volume* getAFP();
 
 private:
+    // Connects and mounts the volume, unless that is already done.
+    success_is_true openSession();
     void openDir(std::string path);
     void closeDir();
     bool pathValid(std::string path);
@@ -245,8 +227,8 @@ public:
     AFPMStream(std::string& path) : MStream(path) {
         auto parser = PeoplesUrlParser::parseURL(path);
         if (parser && parser->scheme == "afp") {
-            uint16_t afp_port = parser->port.empty() ? AFP_DEFAULT_PORT : std::stoi(parser->port);
-            _session = SessionBroker::obtain<AFPMSession>(parser->host, afp_port);
+            _session = AFPMSession::obtain(parser->host, parser->port, parser->user,
+                                           parser->password);
         }
     }
     ~AFPMStream() override {
